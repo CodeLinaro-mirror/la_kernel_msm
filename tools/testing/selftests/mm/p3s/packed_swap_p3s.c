@@ -923,6 +923,103 @@ static int near_capacity_swap_pressure(void)
 	return passed ? KSFT_PASS : KSFT_FAIL;
 }
 
+/*
+ * Reject swapped cross-slice moves before unmapping destination, keep same-slice
+ * swap PTEs working, and copy swapcache folios after read swapin.
+ */
+static int swapped_misaligned_mremap(void)
+{
+	struct mapping source = map_tuples(2 * NATIVE_PAGE_SIZE);
+	struct mapping source2 = map_tuples(2 * NATIVE_PAGE_SIZE);
+	struct mapping target = map_tuples(3 * NATIVE_PAGE_SIZE);
+	unsigned char *moved;
+	unsigned int slice;
+	size_t byte;
+	int ret = KSFT_FAIL;
+
+	if (source.base == MAP_FAILED || source2.base == MAP_FAILED ||
+	    target.base == MAP_FAILED)
+		goto out;
+	for (slice = 0; slice < 2 * P3S_SLICES; slice++) {
+		memset(source.base + slice * PROCESS_PAGE_SIZE, 0x40 + slice,
+		       PROCESS_PAGE_SIZE);
+		memset(source2.base + slice * PROCESS_PAGE_SIZE, 0x50 + slice,
+		       PROCESS_PAGE_SIZE);
+	}
+	if (!pageout_reaches_swap(source.base, 2 * NATIVE_PAGE_SIZE,
+				  2 * NATIVE_PAGE_SIZE) ||
+	    !pageout_reaches_swap(source2.base, 2 * NATIVE_PAGE_SIZE,
+				  2 * NATIVE_PAGE_SIZE)) {
+		ret = KSFT_SKIP;
+		goto out;
+	}
+	for (slice = 0; slice < 2 * P3S_SLICES; slice++) {
+		uint64_t entry;
+
+		if (!p3s_pagemap_entry(source.base + slice * PROCESS_PAGE_SIZE,
+				       &entry) ||
+		    (entry & PM_PRESENT) || !(entry & PM_SWAP))
+			goto out;
+		if (!p3s_pagemap_entry(source2.base + slice * PROCESS_PAGE_SIZE,
+				       &entry) ||
+		    (entry & PM_PRESENT) || !(entry & PM_SWAP))
+			goto out;
+	}
+
+	memset(target.base + PROCESS_PAGE_SIZE, 0x77, 2 * NATIVE_PAGE_SIZE);
+	errno = 0;
+	moved = mremap(source.base, 2 * NATIVE_PAGE_SIZE, 2 * NATIVE_PAGE_SIZE,
+		       MREMAP_MAYMOVE | MREMAP_FIXED,
+		       target.base + PROCESS_PAGE_SIZE);
+	if (moved != MAP_FAILED || errno != EINVAL)
+		goto out;
+	for (byte = 0; byte < 2 * NATIVE_PAGE_SIZE; byte++)
+		if (target.base[PROCESS_PAGE_SIZE + byte] != 0x77)
+			goto out;
+	for (slice = 0; slice < 2 * P3S_SLICES; slice++) {
+		uint64_t entry;
+
+		if (!p3s_pagemap_entry(source.base + slice * PROCESS_PAGE_SIZE,
+				       &entry) ||
+		    (entry & PM_PRESENT) || !(entry & PM_SWAP))
+			goto out;
+	}
+
+	/* Same-phase move must preserve the swapped slices. */
+	moved = mremap(source.base, 2 * NATIVE_PAGE_SIZE, 2 * NATIVE_PAGE_SIZE,
+		       MREMAP_MAYMOVE | MREMAP_FIXED, target.base);
+	if (moved != target.base)
+		goto out;
+	for (byte = 0; byte < 2 * NATIVE_PAGE_SIZE; byte++)
+		if (moved[byte] != 0x40 + byte / PROCESS_PAGE_SIZE)
+			goto out;
+
+	/* Read-swapin leaves folios in swapcache; cross-slice move must copy. */
+	for (slice = 0; slice < 2 * P3S_SLICES; slice++) {
+		unsigned char *ptr = source2.base + slice * PROCESS_PAGE_SIZE;
+		unsigned char val = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+
+		if (val != 0x50 + slice)
+			goto out;
+	}
+	moved = mremap(source2.base, 2 * NATIVE_PAGE_SIZE, 2 * NATIVE_PAGE_SIZE,
+		       MREMAP_MAYMOVE | MREMAP_FIXED,
+		       target.base + PROCESS_PAGE_SIZE);
+	if (moved != target.base + PROCESS_PAGE_SIZE)
+		goto out;
+	ret = KSFT_PASS;
+	for (byte = 0; byte < 2 * NATIVE_PAGE_SIZE; byte++)
+		if (moved[byte] != 0x50 + byte / PROCESS_PAGE_SIZE) {
+			ret = KSFT_FAIL;
+			break;
+		}
+out:
+	unmap_mapping(&target);
+	unmap_mapping(&source2);
+	unmap_mapping(&source);
+	return ret;
+}
+
 #define RUN_SWAP_CASE(fn_call) do { \
 	if (!p3s_swap_available()) \
 		SKIP(return, "swap is unavailable"); \
@@ -1000,6 +1097,11 @@ TEST(swap_fork_after_swapin_dontneed)
 TEST(swap_swapin_preserves_slice_data)
 {
 	RUN_SWAP_CASE(swapin_preserves_slice_data());
+}
+
+TEST(swap_misaligned_mremap)
+{
+	RUN_SWAP_CASE(swapped_misaligned_mremap());
 }
 
 P3S_HARNESS_4KB_MAIN

@@ -75,7 +75,9 @@ TEST_F(swap_move, cross_slice_move_is_rejected)
 {
 	void *moved;
 	int error;
+	size_t i;
 
+	memset(self->dst + PROCESS_PAGE_SIZE, 0x77, LENGTH);
 	errno = 0;
 	moved = mremap(self->src, LENGTH, LENGTH,
 		       MREMAP_MAYMOVE | MREMAP_FIXED,
@@ -83,6 +85,30 @@ TEST_F(swap_move, cross_slice_move_is_rejected)
 	error = errno;
 	EXPECT_EQ(MAP_FAILED, moved);
 	EXPECT_EQ(EINVAL, error);
+	EXPECT_TRUE(swapped_range(self->src));
+	for (i = 0; i < LENGTH; i++)
+		ASSERT_EQ(0x77, self->dst[PROCESS_PAGE_SIZE + i]);
+}
+
+TEST_F(swap_move, cross_slice_move_after_read_swapin_copies)
+{
+	unsigned char *moved;
+	size_t off, i;
+
+	for (off = 0; off < LENGTH; off += PROCESS_PAGE_SIZE) {
+		unsigned char val = __atomic_load_n(self->src + off,
+						    __ATOMIC_RELAXED);
+
+		ASSERT_EQ(0x40 + off / PROCESS_PAGE_SIZE, val);
+		EXPECT_TRUE(p3s_page_present(self->src + off));
+	}
+	memset(self->dst + PROCESS_PAGE_SIZE, 0x77, LENGTH);
+	moved = mremap(self->src, LENGTH, LENGTH,
+		       MREMAP_MAYMOVE | MREMAP_FIXED,
+		       self->dst + PROCESS_PAGE_SIZE);
+	ASSERT_EQ(self->dst + PROCESS_PAGE_SIZE, moved);
+	for (i = 0; i < LENGTH; i++)
+		ASSERT_EQ(0x40 + i / PROCESS_PAGE_SIZE, moved[i]);
 }
 
 TEST_F(swap_move, same_slice_move_keeps_data)

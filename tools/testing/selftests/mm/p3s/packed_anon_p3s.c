@@ -706,4 +706,52 @@ TEST(packed_anon_cross_cpu_swapcache_swapin_packs)
 	munmap(reservation, total + NATIVE_PAGE_SIZE);
 }
 
+static bool mremap_handles_packed_tuple(bool same_slice)
+{
+	unsigned char *src_reservation = NULL;
+	unsigned char *dst_reservation = NULL;
+	unsigned char *dst_base;
+	unsigned char *src;
+	unsigned char *dst;
+	uint64_t pfn[P3S_SLICES];
+	void *moved;
+	bool passed = false;
+
+	src = map_aligned(2 * NATIVE_PAGE_SIZE, &src_reservation);
+	dst_base = map_aligned(3 * NATIVE_PAGE_SIZE, &dst_reservation);
+	if (src == MAP_FAILED || dst_base == MAP_FAILED)
+		goto out;
+	dst = dst_base + (same_slice ? 0 : PROCESS_PAGE_SIZE);
+	populate(src);
+	if (!read_pfns(src, pfn))
+		goto out;
+	if (pfn[0] && !same_pfn(pfn))
+		goto out;
+
+	moved = mremap(src, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
+		       MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+	if (same_slice)
+		passed = moved == dst && verify(dst) && read_pfns(dst, pfn) &&
+			 (!pfn[0] || same_pfn(pfn));
+	else
+		passed = moved == dst && verify(dst);
+
+out:
+	if (src_reservation)
+		munmap(src_reservation, 3 * NATIVE_PAGE_SIZE);
+	if (dst_reservation)
+		munmap(dst_reservation, 4 * NATIVE_PAGE_SIZE);
+	return passed;
+}
+
+TEST(packed_anon_same_phase_mremap)
+{
+	EXPECT_TRUE(mremap_handles_packed_tuple(true));
+}
+
+TEST(packed_anon_cross_phase_mremap_copies)
+{
+	EXPECT_TRUE(mremap_handles_packed_tuple(false));
+}
+
 P3S_HARNESS_4KB_MAIN

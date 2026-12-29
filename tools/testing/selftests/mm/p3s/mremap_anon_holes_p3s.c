@@ -1,8 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Moving zero-page and DONTUNMAP anonymous slices. */
+/* Moving zero-page, DONTUNMAP, and guard-marker anonymous slices. */
 #define _GNU_SOURCE
+#include <signal.h>
+#include <sys/wait.h>
+
 #include "p3s_slice_test.h"
 #include "p3s_harness.h"
+
+#ifndef MADV_GUARD_INSTALL
+#define MADV_GUARD_INSTALL 102
+#endif
+
+static bool guard_read_faults(const unsigned char *address)
+{
+	pid_t child = fork();
+	int status;
+
+	if (child < 0)
+		return false;
+	if (!child) {
+		unsigned char value = *address;
+
+		_exit(value == 0xff ? EXIT_FAILURE : EXIT_SUCCESS);
+	}
+	if (waitpid(child, &status, 0) != child)
+		return false;
+	return WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
 
 TEST(zero_page_slices_mremap)
 {
@@ -24,13 +48,13 @@ TEST(zero_page_slices_mremap)
 	for (slice = 0; slice < P3S_SLICES; slice++)
 		value |= src[slice * PROCESS_PAGE_SIZE];
 	EXPECT_EQ(0, value);
-	errno = 0;
 	moved = mremap(src, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
 		       MREMAP_MAYMOVE | MREMAP_FIXED, dst);
-	EXPECT_EQ(MAP_FAILED, moved);
-	EXPECT_EQ(EINVAL, errno);
-	dst = dst_area;
-	moved = mremap(src, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
+	ASSERT_EQ(dst, moved);
+	for (slice = 0; slice < P3S_SLICES; slice++)
+		EXPECT_EQ(0, dst[slice * PROCESS_PAGE_SIZE]);
+	dst = dst_area + 2 * NATIVE_PAGE_SIZE;
+	moved = mremap(moved, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
 		       MREMAP_MAYMOVE | MREMAP_FIXED, dst);
 	ASSERT_EQ(dst, moved);
 	for (slice = 0; slice < P3S_SLICES; slice++)
@@ -71,14 +95,15 @@ TEST(dontunmap_mremap)
 		void *moved;
 
 		memset(src_page, value, PROCESS_PAGE_SIZE);
-		errno = 0;
 		moved = mremap(src_page, PROCESS_PAGE_SIZE, PROCESS_PAGE_SIZE,
 			       MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
 			       dst_page);
-		ASSERT_EQ(MAP_FAILED, moved);
-		ASSERT_EQ(EINVAL, errno);
-		ASSERT_EQ(value, src_page[0]);
+		ASSERT_EQ(dst_page, moved);
+		EXPECT_EQ(value, dst_page[0]);
+		EXPECT_EQ(value, dst_page[PROCESS_PAGE_SIZE - 1]);
+		EXPECT_EQ(0, src_page[0]);
 
+		memset(src_page, value, PROCESS_PAGE_SIZE);
 		dst_page = dst_area + src_slice * PROCESS_PAGE_SIZE;
 		moved = mremap(src_page, PROCESS_PAGE_SIZE, PROCESS_PAGE_SIZE,
 			       MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
@@ -90,6 +115,55 @@ TEST(dontunmap_mremap)
 	}
 	munmap(src_reservation, 2 * NATIVE_PAGE_SIZE);
 	munmap(dst_reservation, 2 * NATIVE_PAGE_SIZE);
+}
+
+TEST(guard_marker_mremap)
+{
+	unsigned char *src_reservation = NULL, *dst_reservation = NULL;
+	unsigned char *src, *dst_area, *dst, *dst2;
+	unsigned char *moved, *moved2;
+
+	src = map_aligned(NATIVE_PAGE_SIZE, &src_reservation);
+	ASSERT_NE(MAP_FAILED, src);
+	dst_area = map_aligned(4 * NATIVE_PAGE_SIZE, &dst_reservation);
+	if (dst_area == MAP_FAILED) {
+		munmap(src_reservation, 2 * NATIVE_PAGE_SIZE);
+		ASSERT_NE(MAP_FAILED, dst_area);
+	}
+
+	memset(src, 0x5a, NATIVE_PAGE_SIZE);
+	if (madvise(src + PROCESS_PAGE_SIZE, PROCESS_PAGE_SIZE,
+		    MADV_GUARD_INSTALL) < 0) {
+		int err = errno;
+
+		munmap(src_reservation, 2 * NATIVE_PAGE_SIZE);
+		munmap(dst_reservation, 5 * NATIVE_PAGE_SIZE);
+		if (err == EINVAL || err == EOPNOTSUPP)
+			SKIP(return, "MADV_GUARD_INSTALL unavailable");
+		ASSERT_EQ(0, err);
+	}
+
+	dst = dst_area + PROCESS_PAGE_SIZE;
+	moved = mremap(src, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
+		       MREMAP_MAYMOVE | MREMAP_FIXED, dst);
+	ASSERT_EQ(dst, moved);
+	EXPECT_EQ(0x5a, moved[0]);
+	EXPECT_EQ(0x5a, moved[2 * PROCESS_PAGE_SIZE]);
+	EXPECT_TRUE(guard_read_faults(moved + PROCESS_PAGE_SIZE));
+
+	dst2 = dst_area + 2 * NATIVE_PAGE_SIZE + 2 * PROCESS_PAGE_SIZE;
+	moved2 = mremap(moved, NATIVE_PAGE_SIZE, NATIVE_PAGE_SIZE,
+			MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP, dst2);
+	ASSERT_EQ(dst2, moved2);
+	EXPECT_EQ(0x5a, moved2[0]);
+	EXPECT_EQ(0x5a, moved2[2 * PROCESS_PAGE_SIZE]);
+	EXPECT_TRUE(guard_read_faults(moved2 + PROCESS_PAGE_SIZE));
+	EXPECT_EQ(0, moved[0]);
+	EXPECT_EQ(0, moved[PROCESS_PAGE_SIZE]);
+	EXPECT_EQ(0, moved[2 * PROCESS_PAGE_SIZE]);
+
+	munmap(src_reservation, 2 * NATIVE_PAGE_SIZE);
+	munmap(dst_reservation, 5 * NATIVE_PAGE_SIZE);
 }
 
 P3S_HARNESS_4KB_MAIN
